@@ -15,9 +15,6 @@ reward!(agent, r)
 reset!(agent)               # between episodes
 ```
 
-Run the tests: `julia --project=FlyBrain -e 'using Pkg; Pkg.test()'`
-Check learning: `julia --project=FlyBrain FlyBrain/examples/bandit.jl` (accuracy goes from 50% to about 95%)
-
 From Python (juliacall renames `act!` to `act_b`):
 
 ```python
