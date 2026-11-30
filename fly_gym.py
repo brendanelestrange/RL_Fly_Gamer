@@ -1,6 +1,6 @@
 """Let the FlyWire fruit-fly connectome learn gymnasium games by reinforcement learning.
 
-Same spiking brain as flappy_fly.py / flappy_readout.py, for any game with a short list of numbers as observation:
+The FlyBrain.jl spiking brain, for any game with a short list of numbers as observation:
 game values -> input neuron populations -> 40 ms of simulated brain -> action.
 
 Two ways to learn, both from the game's reward only:
@@ -22,10 +22,10 @@ import json
 import os
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 
+ROOT = Path(__file__).resolve().parent
 EVAL_SEED = 900_000_000        # evaluation games never overlap training games
 VALID_SEED = 600_000_000       # games used to choose between greedy and sampled play
 # smell circuit (antennal lobe, lateral horn, mushroom body calyx) + premotor lateral accessory lobes: 11,795 neurons
@@ -33,25 +33,56 @@ NEUROPILS = "AL_L,LH_L,MB_CA_L,LAL_L,LAL_R"
 MAX_INPUT_NEURONS = 2400       # games with many inputs get smaller populations instead of using up the brain
 
 GYM_HELPERS = r"""
+using SparseArrays
+# Excitatory synapses every neuron receives from the input neurons (-Inf for the input neurons themselves).
+function input_reach(a)
+    W = a.brain.W
+    s = zeros(size(W, 1)); for p in a.inputs, i in p; s[i] = 1.0; end
+    score = W * (s .* Float64.(a.brain.sign .== 1))
+    score[s .> 0] .= -Inf
+    return score
+end
+
+reservoir_ids(a, K) = sortperm(input_reach(a), rev=true)[1:K]
+
+function set_wiring!(a, inputs, outputs)
+    a.inputs = inputs; a.outputs = outputs
+    a.action_of .= 0
+    for (k, p) in enumerate(outputs); a.action_of[p] .= k; end
+end
+
+# Output populations: the neurons the input neurons reach most, instead of FlyBrain's highest in-degree.
+function downstream_outputs!(a, pop)
+    chosen = shuffle(sortperm(input_reach(a), rev=true)[1:length(a.outputs) * pop])
+    set_wiring!(a, a.inputs, collect.(Iterators.partition(chosen, pop)))
+end
+
 # One decision: spike counts of the K read-out neurons, then of every output population.
 function brain_step!(a, obs, pos, K)
-    b = a.brain
     c = zeros(K + length(a.outputs))
-    for _ in 1:a.steps
-        for (d, x) in enumerate(obs)
-            pop = x > 0 ? a.inputs[2d-1] : a.inputs[2d]
-            p_spike = a.max_hz * min(abs(x), 1) * b.p.dt / 1000
-            for i in pop
-                rand() < p_spike && (b.g[i] += a.input_mv)
-            end
-        end
-        for i in step!(b)
+    decide!(a, obs) do spikes
+        for i in spikes
             pos[i] > 0 && (c[pos[i]] += 1)
             a.action_of[i] > 0 && (c[K + a.action_of[i]] += 1)
         end
     end
-    b.e .*= exp(-a.steps * b.p.dt / b.p.tau_e)
     return c
+end
+
+# Reward-modulated STDP restricted to the synapses onto the chosen action's population (excitatory presynaptic
+# neurons only, same bounds as FlyBrain.reward!). Upstream synapses stay fixed.
+function reward_chosen!(a, r, action)
+    b = a.brain
+    b.learning || return
+    surprise = r - b.baseline
+    b.baseline += 0.05 * surprise
+    W, I = b.W, b.incoming
+    for post in a.outputs[action + 1], m in nzrange(I, post)
+        pre = rowvals(I)[m]
+        b.sign[pre] == 1 || continue
+        k = nonzeros(I)[m]
+        W.nzval[k] = clamp(W.nzval[k] + b.p.lr * surprise * b.e[k], 0, b.p.w_max * b.W0[k])
+    end
 end
 
 as_pops(flat, pop) = collect.(Iterators.partition(Int.(collect(flat)), pop))
@@ -62,22 +93,35 @@ flat(pops) = reduce(vcat, pops)
 """
 
 
+def start_julia(seed):
+    """Julia with FlyBrain and the helpers above loaded."""
+    os.environ.setdefault("PYTHON_JULIACALL_HANDLE_SIGNALS", "yes")
+    julia = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Julia-1.13.4" / "bin" / "julia.exe"
+    if julia.exists():       # Windows: use this Julia instead of downloading another; its DLLs must be findable
+        os.environ.setdefault("PYTHON_JULIAPKG_EXE", str(julia))
+        os.environ["PATH"] = str(julia.parent) + os.pathsep + os.environ["PATH"]
+        os.add_dll_directory(str(julia.parent))
+    from juliacall import Main as jl
+    jl.seval(f'import Pkg; Pkg.activate(raw"{ROOT / "FlyBrain"}"; io=devnull); using FlyBrain, Serialization, Random')
+    jl.seval(GYM_HELPERS)
+    jl.seval(f"Random.seed!({seed})")
+    return jl
+
+
 class FlyBrainPlayer:
     """The connectome with one input pair per game value and one output population per choice."""
 
     def __init__(self, n_obs, n_out, cfg, wiring=None):
-        import flappy_fly as ff
-        import flappy_readout as fr
         self.pop = min(cfg["pop"], MAX_INPUT_NEURONS // (2 * n_obs))
         if self.pop < 2:
             raise ValueError(f"{n_obs} inputs are too many for this brain (about {MAX_INPUT_NEURONS // 4} at most)")
-        self.jl, self.agent = ff.load_brain(SimpleNamespace(
-            load=None, n_obs=n_obs, n_actions=n_out, neuropils=cfg["neuropils"], pop=self.pop,
-            action_ms=cfg["action_ms"], seed=cfg["seed"], max_hz=200.0, input_mv=70.0, lr=cfg["stdp_lr"],
-            tau_e=500.0, outputs="downstream", select_wiring=0, print_wiring_score=False))
-        jl = self.jl
-        jl.seval(fr.RES_HELPERS)
-        jl.seval(GYM_HELPERS)
+        self.jl = jl = start_julia(cfg["seed"])
+        neuropils = "nothing" if cfg["neuropils"] == "all" else json.dumps(cfg["neuropils"].split(","))
+        self.agent = jl.seval(
+            f'make_agent(raw"{ROOT / "connections_princeton.csv"}"; n_obs={n_obs}, n_actions={n_out}, '
+            f'neuropils={neuropils}, n_per_pop={self.pop}, action_ms={cfg["action_ms"]}, '
+            f'params=FlyBrain.Params(lr={float(cfg["stdp_lr"])}))')
+        jl.downstream_outputs_b(self.agent, self.pop)
         self.agent.brain.learning = False
         self.K = cfg["K"]
         if wiring:        # a saved player: put the exact same neurons back instead of trusting the seed

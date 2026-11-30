@@ -5,3 +5,8 @@ connections_princeton.csv
 coordinates_princeton.csv
 *.jls
 Manifest.toml
+
+# OS and Python clutter
+HOW_IT_WORKS.md
+.DS_Store
+__pycache__/

@@ -28,9 +28,10 @@ function make_agent(path; n_obs, n_actions, neuropils=nothing, n_per_pop=20,
     Agent(Brain(c, params), inputs, outputs, action_of, steps, max_hz, input_mv)
 end
 
-function act!(a::Agent, obs)
+# One decision: drive the input populations from obs for a.steps steps of brain time,
+# calling on_spikes(spiking neurons) after every step.
+function decide!(on_spikes, a::Agent, obs)
     b = a.brain
-    counts = zeros(Int, length(a.outputs))
     for _ in 1:a.steps
         for (d, x) in enumerate(obs)
             pop = x > 0 ? a.inputs[2d-1] : a.inputs[2d]
@@ -39,11 +40,18 @@ function act!(a::Agent, obs)
                 rand() < p_spike && (b.g[i] += a.input_mv)
             end
         end
-        for i in step!(b)
+        on_spikes(step!(b))
+    end
+    b.e .*= exp(-a.steps * b.p.dt / b.p.tau_e)
+end
+
+function act!(a::Agent, obs)
+    counts = zeros(Int, length(a.outputs))
+    decide!(a, obs) do spikes
+        for i in spikes
             a.action_of[i] > 0 && (counts[a.action_of[i]] += 1)
         end
     end
-    b.e .*= exp(-a.steps * b.p.dt / b.p.tau_e)
     return rand(findall(==(maximum(counts)), counts)) - 1
 end
 

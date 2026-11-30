@@ -49,8 +49,14 @@ def over(*scale):
 
 
 def flappy_features(obs):
-    import flappy_fly
-    return flappy_fly.features(obs)
+    """Flappy Bird's 12 normalised values -> 4 inputs: below the gap centre, falling, pipe close, low on the screen."""
+    bird_x, pipe_w, bird_h = 0.2, 52 / 288, 24 / 512      # the env puts the bird at 20% of the width
+    pipes = obs[:9].reshape(3, 3)                          # (x, top-gap edge, bottom-gap edge), sorted by x
+    ahead = [p for p in pipes if p[0] + pipe_w > bird_x - 0.02]
+    x, top, bottom = ahead[0] if ahead else pipes[-1]
+    bird_y, vel = obs[9] + bird_h / 2, obs[10]
+    gap_centre = (top + bottom) / 2 if bottom > top else 0.4
+    return np.clip(np.array([(bird_y - gap_centre) * 5, vel, 1 - 2 * x, (bird_y - 0.4) * 3], dtype=np.float64), -1, 1)
 
 
 def mountain_car_energy(obs):
@@ -98,7 +104,7 @@ PRESETS = {
                         senses=[("hand under 14", "hand over 14"), ("dealer low", "dealer high"),
                                 ("no usable ace", "usable ace")],
                         moves=["stick", "hit"]),
-    "flappy": Preset("FlappyBird-v0", "Flappy Bird (same features as flappy_fly.py; set --gap)",
+    "flappy": Preset("FlappyBird-v0", "Flappy Bird (set --gap)",
                      flappy_features, 4, repeat=3, noop=0,
                      make=dict(use_lidar=False, pipe_gap=150, score_limit=100),
                      train=dict(steps=200_000, gamma=0.95),

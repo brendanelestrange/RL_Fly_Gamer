@@ -1,7 +1,7 @@
 """Watch any game and the fly brain firing side by side, live in the browser.
 
 The game frames come straight from the gymnasium environment. The brain is the same simulation that fly_gym.py
-(or flappy_fly.py / flappy_readout.py) runs; here every spike of every 0.5 ms step is recorded and streamed to
+runs; here every spike of every 0.5 ms step is recorded and streamed to
 viewer/index.html, where each neuron sits at its real FlyWire position.
 
 Needs: pip install numpy "gymnasium[classic-control,toy-text,box2d]" flappy-bird-gymnasium pygame juliacall
@@ -10,7 +10,6 @@ Every trained player (pick the game in the page):  python fly_viewer.py
 One player:                                        python fly_viewer.py --load players/lunarlander.npz
 An untrained brain on any gymnasium game:          python fly_viewer.py --game MountainCarContinuous-v0
 The same, learning by STDP while you watch:        python fly_viewer.py --game cartpole --learn
-Flappy Bird brains from the older scripts:         python fly_viewer.py --load readout_rl_gap150.jls --pipe-gap 150
 
 Neuron positions are read from coordinates_princeton.csv (FlyWire: root_id,position,supervoxel_id) next to
 this file, or from --coords (download it from codex.flywire.ai). Without it the viewer still works, with a
@@ -28,7 +27,6 @@ import signal
 import threading
 import time
 import webbrowser
-from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -37,14 +35,11 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
 import numpy as np
 
-import flappy_fly as ff
-import flappy_readout as fr
 import fly_gym as fy
 
 ROOT = Path(__file__).resolve().parent
 OTHER, INPUT, ACT = 0, 1, 2      # neuron roles; ACT + g pushes action group g
 MAX_GROUPS = 5                   # more choices than this share a colour
-SMELL = "AL_L,LH_L,MB_CA_L"      # what the older Flappy Bird brains (.jls) were trained on
 REGIONS = {"AL": "antennal lobe", "LH": "lateral horn", "MB_CA": "mushroom body", "LAL": "LAL (premotor)"}
 DEFAULT_FPS = 30
 EXPLORE = 0.1                    # random actions while learning (--learn)
@@ -52,23 +47,13 @@ STEP_SECONDS = 1.6               # "One decision" plays this slowly
 END_SECONDS = 0.9
 
 VIEWER_HELPERS = r"""
-# Same loop (and same random draws) as brain_step! / reservoir_counts! / act!, but keeps every spike.
+# Same decision (and same random draws) as brain_step!, but keeps every spike.
 function record_decision!(a, obs)
-    b = a.brain
-    ids, per_step = Int32[], zeros(Int32, a.steps)
-    for t in 1:a.steps
-        for (d, x) in enumerate(obs)
-            pop = x > 0 ? a.inputs[2d-1] : a.inputs[2d]
-            p_spike = a.max_hz * min(abs(x), 1) * b.p.dt / 1000
-            for i in pop
-                rand() < p_spike && (b.g[i] += a.input_mv)
-            end
-        end
-        sp = step!(b)
-        append!(ids, sp)
-        per_step[t] = length(sp)
+    ids, per_step = Int32[], Int32[]
+    decide!(a, obs) do spikes
+        append!(ids, spikes)
+        push!(per_step, length(spikes))
     end
-    b.e .*= exp(-a.steps * b.p.dt / b.p.tau_e)
     return ids, per_step
 end
 
@@ -123,66 +108,12 @@ def pushed_choice(w, slices):
 
 
 class Fly:
-    """A brain, the game it plays and how its spikes become actions. decide() returns
+    """A player from fly_gym.py, or an untrained brain on a game, and how its spikes become actions. decide() returns
     ([choice per head], [score of every choice], spiking neuron indices, spikes per 0.5 ms step)."""
+    first_seed = fy.EVAL_SEED        # the same games fly_gym.py test plays
     unit = "probability"             # what the scores are: probability, or spikes
     score_label = "Return"
-    first_seed = fy.EVAL_SEED        # the same games fly_gym.py test plays
     learning = False
-
-    def setup(self, title, kind, game, jl, agent, neuropils, members):
-        """members: for every choice, the neurons that push it (strongest first)."""
-        self.title, self.kind, self.game, self.jl, self.agent, self.neuropils = title, kind, game, jl, agent, neuropils
-        jl.seval(VIEWER_HELPERS)
-        self.moves = game.moves
-        self.steps, self.dt = int(agent.steps), float(agent.brain.p.dt)
-        self.N = len(agent.brain.v)
-        self.sign = np.array(agent.brain.sign)
-        self.inputs = [np.array(p) - 1 for p in agent.inputs]
-        self.group_of, self.groups = action_groups(self.moves)
-        self.members = [[] for _ in self.groups]
-        for choice, ids in enumerate(members):
-            self.members[self.group_of[choice]] += [int(i) for i in ids]
-        self.role = np.zeros(self.N, dtype=np.uint8)
-        for g, ids in enumerate(self.members):
-            self.role[ids] = ACT + g
-        self.role[np.concatenate(self.inputs)] = INPUT
-
-    def reset(self):
-        self.jl.reset_b(self.agent)
-
-    def spikes(self, f):
-        ids, per_step = self.jl.record_decision_b(self.agent, f)
-        return np.array(ids, dtype=np.int64) - 1, np.array(per_step, dtype=np.int64)
-
-    def score(self, total):
-        """The number shown as the result of a game."""
-        return total
-
-    def learn(self, r, bonus, f, term, done):
-        """Called after every game step with the reward and the next input."""
-
-    def neuropil_list(self):
-        return "nothing" if self.neuropils == "all" else json.dumps(self.neuropils.split(","))
-
-    def root_ids(self):
-        """FlyWire ids, or None if the saved agent was built from other neuropils."""
-        c = self.jl.seval(f'load_connectome(raw"{ROOT / "connections_princeton.csv"}"; neuropils={self.neuropil_list()})')
-        ids = np.array(c.ids)
-        return ids if len(ids) == self.N else None
-
-    def regions(self, ids):
-        fn = self.jl.seval(f'ids -> neuron_regions(raw"{ROOT / "connections_princeton.csv"}", '
-                           f'Int.(collect(ids)), {self.neuropil_list()})')
-        return [str(r) for r in fn(ids)]
-
-    def edges(self, n=1500):
-        pre, post, w = self.jl.strongest_edges(self.agent, np.concatenate(self.members).astype(int) + 1, n)
-        return np.array(pre) - 1, np.array(post) - 1, np.array(w)
-
-
-class GymFly(Fly):
-    """A player from fly_gym.py (any game), or an untrained brain on that game."""
 
     def __init__(self, args, path=None):
         if path:
@@ -191,16 +122,16 @@ class GymFly(Fly):
                 raise ValueError(f"{path} was trained with --no-brain, so there is no brain to watch")
             with np.load(path, allow_pickle=False) as z:
                 neuropils = json.loads(str(z["config"]))["neuropils"]
-            title = Path(path).stem
+            self.title = Path(path).stem
         else:
             self.game = game = fy.make_game(args.game, "rgb_array")
             if game.needs_calibration:
                 game.calibrate(seed=args.seed)
             neuropils = args.neuropils or fy.NEUROPILS
             self.player = fy.FlyBrainPlayer(game.n_obs, sum(game.heads), dict(
-                neuropils=neuropils, pop=args.pop, K=args.K or 500, action_ms=40, seed=args.seed, stdp_lr=args.lr))
+                neuropils=neuropils, pop=args.pop, K=args.K, action_ms=40, seed=args.seed, stdp_lr=args.lr))
             self.policy = dict(voter=fy.Voter(game.heads))
-            title = f"{args.game} (untrained)"
+            self.title = f"{args.game} (untrained)"
         game, player = self.game, self.player
         self.rng = np.random.default_rng(12345)
         self.read = player.ids - 1
@@ -211,7 +142,7 @@ class GymFly(Fly):
             choice, strength = pushed_choice(ro.w[:, :-1], ro.slices)
             order = np.argsort(-strength)
             members = [[self.read[k] for k in order if choice[k] == c] for c in range(ro.w.shape[0])]
-            kind = "frozen connectome + trained readout"
+            self.kind = "frozen connectome + trained readout"
         else:
             members = [np.array(p) - 1 for p in player.agent.outputs]
             self.unit = "spikes above its average"
@@ -220,23 +151,44 @@ class GymFly(Fly):
                 critic = fy.Readout(player.K, game.heads, *fy.warm_up(game, player, args.seed))
                 self.dopamine, self.last = fy.Dopamine(critic, args.gamma, args.critic_lr), None
                 player.agent.brain.learning = True
-            kind = "STDP, learning" if self.learning else "STDP, frozen" if path else "untrained connectome"
-        self.setup(title, kind, game, player.jl, player.agent, neuropils, members)
-        self.action_of = np.array(player.agent.action_of)
+            self.kind = "STDP, learning" if self.learning else "STDP, frozen" if path else "untrained connectome"
         if hasattr(game.env.unwrapped, "_pipe_gap"):
             self.score_label = "Pipes"
 
+        jl, agent = self.jl, self.agent = player.jl, player.agent
+        self.neuropils = neuropils
+        jl.seval(VIEWER_HELPERS)
+        self.moves = game.moves
+        self.steps, self.dt = int(agent.steps), float(agent.brain.p.dt)
+        self.N = len(agent.brain.v)
+        self.sign = np.array(agent.brain.sign)
+        self.inputs = [np.array(p) - 1 for p in agent.inputs]
+        self.action_of = np.array(agent.action_of)
+        self.group_of, self.groups = action_groups(self.moves)
+        self.members = [[] for _ in self.groups]          # for every colour group, the neurons that push it
+        for choice, ids in enumerate(members):
+            self.members[self.group_of[choice]] += [int(i) for i in ids]
+        self.role = np.zeros(self.N, dtype=np.uint8)
+        for g, ids in enumerate(self.members):
+            self.role[ids] = ACT + g
+        self.role[np.concatenate(self.inputs)] = INPUT
+
+    def reset(self):
+        self.jl.reset_b(self.agent)
+        self.last = None
+
+    def spikes(self, f):
+        ids, per_step = self.jl.record_decision_b(self.agent, f)
+        return np.array(ids, dtype=np.int64) - 1, np.array(per_step, dtype=np.int64)
+
     def score(self, total):
+        """The number shown as the result of a game."""
         return int(self.game.info["score"]) if self.score_label == "Pipes" else total
 
     def count(self, ids):
         """The two things FlyBrainPlayer.step returns, from a list of spikes."""
         out = np.bincount(self.action_of[ids], minlength=sum(self.game.heads) + 1)[1:]
         return np.bincount(ids, minlength=self.N)[self.read].astype(float), out.astype(float)
-
-    def reset(self):
-        super().reset()
-        self.last = None
 
     def decide(self, f):
         ids, per_step = self.spikes(f)
@@ -255,6 +207,7 @@ class GymFly(Fly):
         return choices, scores, ids, per_step
 
     def learn(self, r, bonus, f, term, done):
+        """Called after every game step with the reward and the next input."""
         if not self.learning:
             return
         self.last[2] = r + bonus
@@ -271,78 +224,23 @@ class GymFly(Fly):
         for s, choice in zip(self.policy["voter"].slices, choices):
             self.jl.reward_chosen_b(self.agent, d, s.start + choice)
 
+    def neuropil_list(self):
+        return "nothing" if self.neuropils == "all" else json.dumps(self.neuropils.split(","))
 
-class FlappyFly(Fly):
-    """A Flappy Bird brain saved by flappy_readout.py (a readout) or flappy_fly.py (an STDP agent)."""
-    score_label = "Pipes"
-    first_seed = 9_000_000           # the same games flappy_readout.py test plays
+    def root_ids(self):
+        """FlyWire ids, or None if the agent was built from other neuropils."""
+        c = self.jl.seval(f'load_connectome(raw"{ROOT / "connections_princeton.csv"}"; neuropils={self.neuropil_list()})')
+        ids = np.array(c.ids)
+        return ids if len(ids) == self.N else None
 
-    def __init__(self, args, path):
-        from fly_games import Game
-        game = Game("flappy", "rgb_array", make=dict(pipe_gap=args.pipe_gap or 100, score_limit=args.score_limit))
-        game.preset = replace(game.preset, repeat=args.frame_skip)
-        game.limit = None            # flappy_readout.py plays until the bird dies or reaches --score-limit
-        neuropils = args.neuropils or SMELL
-        res = fr.Reservoir(args.K or 300, args.seed, neuropils, args.pop)      # also starts Julia
-        jl, self.ro, agent = res.jl, None, res.agent
-        self.args = args
-        saved = jl.deserialize(str(Path(path).resolve()))
-        if jl.isa(saved, jl.Agent):
-            agent = saved
-            self.learning = args.learn
-            kind = "STDP, learning" if args.learn else "STDP, frozen"
-            members = [np.array(p) - 1 for p in agent.outputs]                 # glide, flap
-            self.unit = "spikes" if args.decide == "max" else "spikes above its average"
-        else:
-            fr.RES_BOOT = res
-            self.ro, K, seed = fr.load(path)
-            if (K, seed) != (args.K or 300, args.seed):
-                res = fr.Reservoir(K, seed, neuropils, args.pop)
-            agent, kind = res.agent, "frozen connectome + trained readout"
-            self.pos = pos = np.array(res.pos)                                 # 0 = not read out, else 1..K
-            ids = np.empty(self.ro.w.size - 1, dtype=int)
-            ids[pos[pos > 0] - 1] = np.flatnonzero(pos)
-            order = np.argsort(-np.abs(self.ro.w[:-1]))
-            members = [[ids[k] for k in order if self.ro.w[k] <= 0], [ids[k] for k in order if self.ro.w[k] > 0]]
-        agent.brain.learning = self.learning
-        self.rng = np.random.default_rng(args.seed)
-        self.base, self.bias = np.zeros(2), float(args.flap_bias)
-        self.setup(Path(path).stem, kind, game, jl, agent, neuropils, members)
+    def regions(self, ids):
+        fn = self.jl.seval(f'ids -> neuron_regions(raw"{ROOT / "connections_princeton.csv"}", '
+                           f'Int.(collect(ids)), {self.neuropil_list()})')
+        return [str(r) for r in fn(ids)]
 
-    def score(self, total):
-        return int(self.game.info["score"])
-
-    def decide(self, f):
-        ids, per_step = self.spikes(f)
-        if self.ro is not None:
-            k = self.pos[ids]
-            counts = np.bincount(k[k > 0] - 1, minlength=self.ro.w.size - 1).astype(float)
-            p = float(self.ro.p(self.ro.x(counts)))
-            return [int(p > 0.5)], [1 - p, p], ids, per_step
-        fired = np.bincount(ids, minlength=self.N)
-        counts = np.array([fired[m].sum() for m in self.members], dtype=float)
-        a = self.args
-        if a.decide == "max":
-            scores, free = counts, True
-        else:                                           # same rule as act_rel! (options B and B2)
-            scores = counts - self.base
-            self.base = self.base + a.base_alpha * scores
-            free = self.bias == 0 and a.flap_target <= 0
-            scores = scores - [0, self.bias]            # flap has to win by this many spikes
-        diff = scores[1] - scores[0]
-        action = int(self.rng.integers(2)) if free and diff == 0 else int(diff > 0)
-        if a.decide != "max" and a.flap_target > 0:
-            self.bias += 0.1 * (action - a.flap_target)
-        return [action], scores, ids, per_step
-
-    def learn(self, r, bonus, f, term, done):
-        if self.learning:
-            self.jl.reward_b(self.agent, r)
-
-
-def open_fly(args, path):
-    """path: a saved player (.npz or .jls), or None for an untrained brain on args.game."""
-    return FlappyFly(args, path) if path and Path(path).suffix == ".jls" else GymFly(args, path)
+    def edges(self, n=1500):
+        pre, post, w = self.jl.strongest_edges(self.agent, np.concatenate(self.members).astype(int) + 1, n)
+        return np.array(pre) - 1, np.array(post) - 1, np.array(w)
 
 
 def find_players(args):
@@ -642,7 +540,7 @@ def build_meta(args, fly, show, hub):
 
 
 def start_show(args, hub, name, path):
-    fly = open_fly(args, path)
+    fly = Fly(args, path)
     show = Show(fly, hub, args.game_seed)
     unwrapped = fly.game.env.unwrapped
     hub.current, hub.gap = name, int(unwrapped._pipe_gap) if hasattr(unwrapped, "_pipe_gap") else None
@@ -680,8 +578,7 @@ def run(args, hub, show, players):
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--load", help="a player saved by fly_gym.py (.npz), or a Flappy Bird brain from flappy_readout.py "
-                    "or flappy_fly.py (.jls). Default: the first player in --players")
+    ap.add_argument("--load", help="a player saved by fly_gym.py (.npz). Default: the first player in --players")
     ap.add_argument("--game", help="watch an untrained brain play this game (a fly_gym.py preset or any gymnasium id)")
     ap.add_argument("--players", default=str(ROOT / "players"), help="folder of players to offer in the page")
     ap.add_argument("--learn", action="store_true", help="STDP brains only: keep learning from reward while you watch")
@@ -690,18 +587,11 @@ def parse_args(argv=None):
     ap.add_argument("--gamma", type=float, default=0.99, help="--learn: discount per decision")
     ap.add_argument("--coords", default=str(ROOT / "coordinates_princeton.csv"), help="FlyWire neuron positions")
     ap.add_argument("--game-seed", type=int, help="first game's seed (default: the games the test commands play)")
-    ap.add_argument("--neuropils", help=f"--game: default {fy.NEUROPILS}. Flappy .jls files: must match training, "
-                    f"default {SMELL}. Players (.npz) remember their own")
-    ap.add_argument("--pop", type=int, default=20, help="--game and .jls: neurons per input/output population")
-    ap.add_argument("--K", type=int, help="--game and .jls: neurons read out (default 500; .jls 300)")
+    ap.add_argument("--neuropils", help=f"--game: default {fy.NEUROPILS}. Players remember their own")
+    ap.add_argument("--pop", type=int, default=20, help="--game: neurons per input/output population")
+    ap.add_argument("--K", type=int, default=500, help="--game: neurons read out")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--pipe-gap", type=int, help="Flappy Bird's gap (default: as trained; .jls 100)")
-    ap.add_argument("--frame-skip", type=int, default=3, help=".jls only: game frames per brain decision")
-    ap.add_argument("--score-limit", type=int, default=100, help=".jls only")
-    ap.add_argument("--decide", choices=["max", "baseline"], default="max", help=".jls STDP agents: see flappy_fly.py")
-    ap.add_argument("--base-alpha", type=float, default=0.02)
-    ap.add_argument("--flap-bias", type=float, default=0.0)
-    ap.add_argument("--flap-target", type=float, default=0.0)
+    ap.add_argument("--pipe-gap", type=int, help="Flappy Bird's gap (default: as trained)")
     ap.add_argument("--port", type=int, default=8303)
     ap.add_argument("--no-open", action="store_true", help="don't open the browser")
     args = ap.parse_args(argv)
@@ -709,8 +599,8 @@ def parse_args(argv=None):
         ap.error("use --load (a saved brain) or --game (an untrained one), not both")
     if args.load and not Path(args.load).exists():
         ap.error(f"'{args.load}' not found. Train one with: python fly_gym.py train GAME --save {args.load}")
-    if args.load and Path(args.load).suffix not in (".npz", ".jls"):
-        ap.error("--load needs a .npz (fly_gym.py) or .jls (flappy_readout.py, flappy_fly.py) file")
+    if args.load and Path(args.load).suffix != ".npz":
+        ap.error("--load needs a .npz player saved by fly_gym.py")
     return args
 
 
