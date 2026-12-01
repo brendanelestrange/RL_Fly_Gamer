@@ -3,9 +3,11 @@ const SIGN = (1, -1, 0)
 
 struct Connectome
     ids::Vector{Int}
-    W::SparseMatrixCSC{Float64,Int}   # W[post, pre] = number of synapses
+    # W[post, pre] = number of synapses
+    W::SparseMatrixCSC{Float64,Int}   
     sign::Vector{Int}
 end
+
 
 function load_connectome(path; neuropils=nothing, min_syn=5)
     cache = "$path.$(hash((neuropils, min_syn))).jls"
@@ -15,6 +17,8 @@ function load_connectome(path; neuropils=nothing, min_syn=5)
     return c
 end
 
+# transforms connectom csv into a weight matrix that ignores weak connections and 
+# stores all necessary information
 function read_connectome(path, neuropils, min_syn)
     index = Dict{Int,Int}()
     ids = Int[]
@@ -42,7 +46,8 @@ function read_connectome(path, neuropils, min_syn)
     W.nzval[W.nzval .< min_syn] .= 0
     dropzeros!(W)
 
-    sign = [SIGN[argmax(v)] for v in votes]   # Dale's law: one transmitter per neuron
+    # Dale's law: one transmitter per neuron
+    sign = [SIGN[argmax(v)] for v in votes]   
     keep = findall(vec(sum(W, dims=1)) .+ vec(sum(W, dims=2)) .> 0)
     return Connectome(ids[keep], W[keep, keep], sign[keep])
 end
