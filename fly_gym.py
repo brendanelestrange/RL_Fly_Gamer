@@ -1,22 +1,22 @@
-"""Let the FlyWire fruit-fly connectome learn gymnasium games by reinforcement learning.
+#Let the FlyWire fruit-fly connectome learn gymnasium games by reinforcement learning
+#
+#The FlyBrain.jl spiking brain, for any game with a short list of numbers as observation:
+#game values -> input neuron populations -> 40 ms of simulated brain -> action.
 
-The FlyBrain.jl spiking brain, for any game with a short list of numbers as observation:
-game values -> input neuron populations -> 40 ms of simulated brain -> action.
+#Two ways to learn, both from the game's reward only:
+#  readout : the connectome is frozen; a linear readout of K neurons' spike counts is trained (PPO, actor + critic).
+#  stdp    : the connectome itself changes. Output populations vote for the action and dopamine-like
+#            reward-modulated STDP changes the synapses onto them; dopamine = reward prediction error.
+#            Learns simple cue -> action games; it did not learn CartPole (see FLY_GYM.md).
 
-Two ways to learn, both from the game's reward only:
-  readout : the connectome is frozen; a linear readout of K neurons' spike counts is trained (PPO, actor + critic).
-  stdp    : the connectome itself changes. Output populations vote for the action and dopamine-like
-            reward-modulated STDP changes the synapses onto them; dopamine = reward prediction error.
-            Learns simple cue -> action games; it did not learn CartPole (see FLY_GYM.md).
+#List the games:    python fly_gym.py list
+#Random baseline:   python fly_gym.py random cartpole
+#Train:             python fly_gym.py train cartpole --save cartpole.npz
+#Test frozen:       python fly_gym.py test --load cartpole.npz --episodes 100
+#Watch it play:     python fly_gym.py test --load cartpole.npz --episodes 3 --render
+#Any other game:    python fly_gym.py train MountainCarContinuous-v0 --save mcc.npz
+#Without the brain: python fly_gym.py train cartpole --no-brain      (how much does the connectome matter?)
 
-List the games:    python fly_gym.py list
-Random baseline:   python fly_gym.py random cartpole
-Train:             python fly_gym.py train cartpole --save cartpole.npz
-Test frozen:       python fly_gym.py test --load cartpole.npz --episodes 100
-Watch it play:     python fly_gym.py test --load cartpole.npz --episodes 3 --render
-Any other game:    python fly_gym.py train MountainCarContinuous-v0 --save mcc.npz
-Without the brain: python fly_gym.py train cartpole --no-brain      (how much does the connectome matter?)
-"""
 import argparse
 import json
 import os
@@ -94,7 +94,7 @@ flat(pops) = reduce(vcat, pops)
 
 
 def start_julia(seed):
-    """Julia with FlyBrain and the helpers above loaded."""
+    #Julia with FlyBrain and the helpers above loaded
     os.environ.setdefault("PYTHON_JULIACALL_HANDLE_SIGNALS", "yes")
     julia = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Julia-1.13.4" / "bin" / "julia.exe"
     if julia.exists():       # Windows: use this Julia instead of downloading another; its DLLs must be findable
@@ -109,9 +109,8 @@ def start_julia(seed):
 
 
 class FlyBrainPlayer:
-    """The connectome with one input pair per game value and one output population per choice."""
-
-    def __init__(self, n_obs, n_out, cfg, wiring=None):
+    #The connectome with one input pair per game value and one output population per choice
+        def __init__(self, n_obs, n_out, cfg, wiring=None):
         self.pop = min(cfg["pop"], MAX_INPUT_NEURONS // (2 * n_obs))
         if self.pop < 2:
             raise ValueError(f"{n_obs} inputs are too many for this brain (about {MAX_INPUT_NEURONS // 4} at most)")
@@ -127,6 +126,7 @@ class FlyBrainPlayer:
         if wiring:        # a saved player: put the exact same neurons back instead of trusting the seed
             jl.restore_wiring_b(self.agent, wiring["inputs"], wiring["outputs"], self.pop)
             ids = wiring["ids"]
+            # ensuring correct connectome file
             if len(wiring["synapses"]):
                 if len(wiring["synapses"]) != len(self.agent.brain.W.nzval):
                     raise ValueError("this player was trained on a different connectome file")
@@ -145,7 +145,7 @@ class FlyBrainPlayer:
         self.jl.reset_b(self.agent)
 
     def step(self, f):
-        """(spike counts of the read-out neurons, spike counts of the output populations)."""
+        #spike counts of the read-out neurons, spike counts of the output populations
         c = np.array(self.jl.brain_step_b(self.agent, f, self.pos, self.K), dtype=np.float64)
         return c[:self.K], c[self.K:]
 
@@ -156,7 +156,7 @@ class FlyBrainPlayer:
 
 
 class NoBrain:
-    """Control: the readout sees what the input populations would get, with no neurons in between."""
+    # control: the readout sees what the input populations would get, with no neurons in between
 
     def __init__(self, n_obs, n_out):
         self.K, self.n_out = 2 * n_obs, n_out
@@ -191,7 +191,7 @@ class Adam:
 
 
 class Readout:
-    """Linear softmax policy (one softmax per head) and linear value estimate on normalised spike counts."""
+    #Linear softmax policy (one softmax per head) and linear value estimate on normalised spike counts
 
     def __init__(self, K, heads, mu, sd):
         self.mu, self.sd, self.heads = mu, sd, heads
@@ -199,7 +199,7 @@ class Readout:
         self.slices = [slice(e - n, e) for n, e in zip(heads, ends)]
         self.w = np.zeros((int(ends[-1]), K + 1))
         self.v = np.zeros(K + 1)
-        self.greedy = True             # frozen play: take the likeliest action, or sample as in training
+        self.greedy = True             # frozen play: take the likeliest action, no learning
 
     def x(self, counts):
         return np.append(np.clip((counts - self.mu) / self.sd, -5, 5), 1.0)
@@ -220,7 +220,7 @@ class Readout:
         return out
 
     def chosen(self, choices):
-        """One-hot matrix of the choices made, over all heads."""
+        #One-hot matrix of the choices made, over all heads
         hot = np.zeros((len(choices), self.w.shape[0]))
         for s, c in zip(self.slices, np.asarray(choices).T):
             hot[np.arange(len(choices)), s.start + c] = 1
@@ -228,7 +228,7 @@ class Readout:
 
 
 class Voter:
-    """STDP players: the output population that fires most above its own running average wins its head."""
+    #STDP players: the output population that fires most above its own running average wins its head
 
     def __init__(self, heads, alpha=0.02):
         ends = np.cumsum(heads)
@@ -246,7 +246,7 @@ class Voter:
 
 
 def advantages(rew, val, next_val, term, done, gamma, lam):
-    """Generalised advantage estimation. next_val[t] is V(s_t+1), kept at time-outs and dropped at real endings."""
+    #Generalised advantage estimation. next_val[t] is V(s_t+1), kept at time-outs and dropped at real endings
     adv, last = np.zeros(len(rew)), 0.0
     for t in reversed(range(len(rew))):
         delta = rew[t] + gamma * next_val[t] * (not term[t]) - val[t]
@@ -279,7 +279,7 @@ def ppo_update(ro, opt_w, opt_v, X, choices, adv, ret, args, lr, rng):
 
 
 def warm_up(game, player, seed, steps=2000):
-    """Random play: mean and spread of every read-out neuron."""
+    #Random play: mean and spread of every read-out neuron
     rng = np.random.default_rng(seed)
     rows, ep = [], 0
     while len(rows) < steps:
@@ -295,7 +295,7 @@ def warm_up(game, player, seed, steps=2000):
 
 
 class RewardScale:
-    """Running spread of the discounted return, so one learning rate suits games with rewards of 1 or 100."""
+    #Running spread of the discounted return, so one learning rate suits games with rewards of 1 or 100
 
     def __init__(self, gamma):
         self.gamma, self.G, self.n, self.mean, self.sq = gamma, 0.0, 0, 0.0, 0.0
@@ -328,7 +328,9 @@ class Log:
         print(f"step {steps:7d}  games {len(self.returns):5d}  last{len(last)} mean return "
               f"{np.mean(last) if last else float('nan'):8.2f}  [{time.time() - self.t0:.0f}s]{extra}", flush=True)
 
-
+# trains a policy using proximal policy optimization (PPO) 
+# allows complex learning through backpropogation, which would otherwise be impossible
+# because the spiking neural network is non differentiable
 def train_readout(args, game, player, save):
     rng = np.random.default_rng(args.seed)
     ro = Readout(player.K, game.heads, *warm_up(game, player, args.seed))
@@ -368,7 +370,7 @@ def train_readout(args, game, player, save):
 
 
 class Dopamine:
-    """Reward prediction error of a linear critic on the spike counts, in units of its own running size."""
+    #Reward prediction error of a linear critic on the spike counts, in units of its own running size
 
     def __init__(self, critic, gamma, lr):
         self.critic, self.gamma, self.lr = critic, gamma, lr
@@ -383,7 +385,7 @@ class Dopamine:
 
 
 def train_stdp(args, game, player, save):
-    """Three-factor learning: spike-timing eligibility x dopamine, dopamine = reward prediction error."""
+    #Three-factor learning: spike-timing eligibility x dopamine, dopamine = reward prediction error
     rng = np.random.default_rng(args.seed)
     jl, agent = player.jl, player.agent
     critic = Readout(player.K, game.heads, *warm_up(game, player, args.seed))   # only its value estimate is used
@@ -422,7 +424,7 @@ def train_stdp(args, game, player, save):
 
 
 def play_frozen(game, player, policy, episodes, seed0=EVAL_SEED):
-    """Evaluation: nothing learns, no exploration, the game's own reward. policy=None plays at random."""
+    #Evaluation: nothing learns, no exploration, the game's own reward. policy=None plays at random
     rng = np.random.default_rng(12345)
     returns, lengths = [], []
     if "voter" in (policy or {}):
@@ -451,7 +453,7 @@ def play_frozen(game, player, policy, episodes, seed0=EVAL_SEED):
 
 
 def pick_play_style(game, player, policy, episodes=30):
-    """Some policies need their randomness (a greedy lander just hovers). Decide on games kept apart from the test."""
+    #Some policies need their randomness (a greedy lander just hovers). Decide on games kept apart from the test
     ro, means = policy["ro"], {}
     for ro.greedy in (True, False):
         means[ro.greedy] = play_frozen(game, player, policy, episodes, VALID_SEED)[0].mean()

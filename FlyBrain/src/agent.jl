@@ -1,7 +1,9 @@
 mutable struct Agent
     brain::Brain
-    inputs::Vector{Vector{Int}}   # two per observation: positive values, negative values
-    outputs::Vector{Vector{Int}}  # one per action
+    # two per observation: positive values, negative values
+    inputs::Vector{Vector{Int}}   
+    # one per action
+    outputs::Vector{Vector{Int}}  
     action_of::Vector{Int}
     steps::Int
     max_hz::Float64
@@ -15,11 +17,15 @@ function make_agent(path; n_obs, n_actions, neuropils=nothing, n_per_pop=20,
     out_degree = vec(sum(c.W .> 0, dims=1))
     in_degree = vec(sum(c.W .> 0, dims=2))
 
+    # creates a pool of the top neurons performing observations
     senders = sortperm(out_degree, rev=true)[1:2n_obs*n_per_pop]
+    # creates a pool of the neurons performing a large amount of actions
     receivers = filter(!in(Set(senders)), sortperm(in_degree, rev=true))[1:n_actions*n_per_pop]
+    # creates chunks of the sender and reciever pools
     inputs = collect.(Iterators.partition(shuffle(senders), n_per_pop))
     outputs = collect.(Iterators.partition(shuffle(receivers), n_per_pop))
 
+    # mapping output neurons to action IDs
     action_of = zeros(Int, length(c.ids))
     for (a, pop) in enumerate(outputs)
         action_of[pop] .= a
@@ -28,8 +34,8 @@ function make_agent(path; n_obs, n_actions, neuropils=nothing, n_per_pop=20,
     Agent(Brain(c, params), inputs, outputs, action_of, steps, max_hz, input_mv)
 end
 
-# One decision: drive the input populations from obs for a.steps steps of brain time,
-# calling on_spikes(spiking neurons) after every step.
+# one decision, drive the input populations from obs for a.steps steps of brain time
+# calling on_spikes(spiking neurons) after every step
 function decide!(on_spikes, a::Agent, obs)
     b = a.brain
     for _ in 1:a.steps
@@ -45,6 +51,7 @@ function decide!(on_spikes, a::Agent, obs)
     b.e .*= exp(-a.steps * b.p.dt / b.p.tau_e)
 end
 
+# selects the actions corresponding to the output population with the highest spike count
 function act!(a::Agent, obs)
     counts = zeros(Int, length(a.outputs))
     decide!(a, obs) do spikes

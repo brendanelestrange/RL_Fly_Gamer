@@ -33,6 +33,8 @@ mutable struct Brain
     learning::Bool
 end
 
+# copies connectome's weight matrix, builds a LUT 
+# to map incoming synapses, and preallocates space
 function Brain(c::Connectome, p::Params=Params())
     N = length(c.ids)
     post, pre, _ = findnz(c.W)
@@ -42,6 +44,8 @@ function Brain(c::Connectome, p::Params=Params())
           Int[], 0.0, true)
 end
 
+# advances the neural network by one timestep, propogating currents from previously 
+# spiking neurons, adding noise, and detecting new spikes.
 function step!(b::Brain)
     p, W = b.p, b.W
     for j in b.spikes, k in nzrange(W, j)
@@ -70,6 +74,7 @@ function step!(b::Brain)
     return b.spikes
 end
 
+# tracks timing between firing neurons to adjust connection strengths
 function stdp!(b::Brain)
     p, W, I = b.p, b.W, b.incoming
     b.x .*= exp(-p.dt / p.tau_stdp)
@@ -84,6 +89,8 @@ function stdp!(b::Brain)
     b.y[b.spikes] .+= 1
 end
 
+# uses advantage and return as well as a baseline to normalize rewards
+# and reward anything better than past average performance
 function reward!(b::Brain, r)
     b.learning || return
     surprise = r - b.baseline
@@ -97,6 +104,7 @@ function reward!(b::Brain, r)
     end
 end
 
+# resets biases to 0
 function reset!(b::Brain)
     b.v .= b.p.v_rest
     b.g .= 0; b.refrac .= 0

@@ -1,17 +1,17 @@
-"""Turn any gymnasium game into something the fly brain can play (no Julia in this file).
+#Turns any gymnasium game into something the fly brain can play.
+#
+#The brain takes numbers in [-1, 1] 
+#and answers with one choice per action "head". A Game does both translations:
+#
+#  observations  Box, scaled to [-1, 1] (by the preset, else measured in random play)
+#                Discrete, n states on ceil(n/2) inputs: state 2k is +1 on input k, state 2k+1 is -1
+#                MultiBinary, MultiDiscrete, Tuple, Dict -> the same, concatenated
+#  actions       Discrete, one head with n choices
+#                MultiDiscrete, MultiBinary -> one head per entry
+#                Box (continuous), one head per dimension, each with --bins evenly spaced values
+#
+#PRESETS holds settings for games we tuned; every other gymnasium id uses the defaults.
 
-The brain takes numbers in [-1, 1] (one pair of input populations each: one for positive, one for negative)
-and answers with one choice per action "head". A Game does both translations:
-
-  observations  Box               -> scaled to [-1, 1] (by the preset, else measured in random play)
-                Discrete(n)       -> n states on ceil(n/2) inputs: state 2k is +1 on input k, state 2k+1 is -1
-                MultiBinary, MultiDiscrete, Tuple, Dict -> the same, concatenated
-  actions       Discrete(n)       -> one head with n choices
-                MultiDiscrete, MultiBinary -> one head per entry
-                Box (continuous)  -> one head per dimension, each with --bins evenly spaced values
-
-PRESETS holds settings for games we tuned; every other gymnasium id uses the defaults.
-"""
 from dataclasses import dataclass, field
 
 import gymnasium
@@ -35,21 +35,20 @@ class Preset:
     senses: list | None = None     # [(name when an input is < 0, name when it is > 0)]. None = automatic
     moves: list | None = None      # [name of each choice], for a game with one action head. None = automatic
 
-
+# creates grid of tiles
 def tiles(columns, n):
-    """Sense names for a grid world: state 2k is +1 on input k, state 2k+1 is -1 (see discrete_code)."""
     def name(i):
         return f"row {i // columns + 1} col {i % columns + 1}" if i < n else ""
     return [(name(2 * k + 1), name(2 * k)) for k in range((n + 1) // 2)]
 
 
+# normalization function
 def over(*scale):
     scale = np.array(scale, dtype=float)
     return lambda obs: np.asarray(obs, dtype=float) / scale
 
-
+#Flappy Bird's 12 normalised values -> 4 inputs: below the gap centre, falling, pipe close, low on the screen
 def flappy_features(obs):
-    """Flappy Bird's 12 normalised values -> 4 inputs: below the gap centre, falling, pipe close, low on the screen."""
     bird_x, pipe_w, bird_h = 0.2, 52 / 288, 24 / 512      # the env puts the bird at 20% of the width
     pipes = obs[:9].reshape(3, 3)                          # (x, top-gap edge, bottom-gap edge), sorted by x
     ahead = [p for p in pipes if p[0] + pipe_w > bird_x - 0.02]
@@ -59,12 +58,12 @@ def flappy_features(obs):
     return np.clip(np.array([(bird_y - gap_centre) * 5, vel, 1 - 2 * x, (bird_y - 0.4) * 3], dtype=np.float64), -1, 1)
 
 
+#Height plus kinetic energy, more velocity is the goal 
 def mountain_car_energy(obs):
-    """Height plus kinetic energy, about 0..100 (the game itself only gives -1 per step). Speed is progress."""
     x, v = obs
     return float(100 * ((np.sin(3 * x) + 1) * 0.5 + 100 * v * v))
 
-
+# presets for the gymnasium games
 PRESETS = {
     "cartpole": Preset("CartPole-v1", "balance a pole on a cart",
                        over(1.2, 1.5, 0.15, 2.0), 4, train=dict(steps=150_000),
@@ -114,14 +113,16 @@ PRESETS = {
 }
 
 
+# compresses input by having two states for each input dimension, -1 or 1
 def discrete_code(n, i):
     v = np.zeros((n + 1) // 2)
     v[i // 2] = -1.0 if i % 2 else 1.0
     return v
 
 
+# takes an observation space from a gymnasium game and simplifies it 
+# to match the input parameters of the fly brain
 def encoder(space):
-    """(which values still need scaling, obs -> vector) for an observation space."""
     if isinstance(space, spaces.Discrete):
         n, start = int(space.n), int(space.start)
         return np.zeros((n + 1) // 2, bool), lambda o: discrete_code(n, int(o) - start)
@@ -146,8 +147,9 @@ def encoder(space):
     raise ValueError(f"observation space {space} is not supported")
 
 
+# generates readable labels for each sensory input channel
+# describes what each channel's off and on are represented by
 def sense_names(space):
-    """[(name when < 0, name when > 0)] for every value encoder(space) produces."""
     if isinstance(space, spaces.Discrete):
         n, start = int(space.n), int(space.start)
         names = [f"state {i + start}" for i in range(n)] + [""]
@@ -164,9 +166,8 @@ def sense_names(space):
         parts = [(k, space.spaces[k]) for k in keys]
     return [tuple(f"{k}: {n}" if n else "" for n in pair) for k, part in parts for pair in sense_names(part)]
 
-
+# assigns labels to the actions avalible depending on the game being played
 def move_names(space, bins):
-    """[[name per choice] per head] for action_heads(space, bins)."""
     heads, act = action_heads(space, bins)
     if isinstance(space, spaces.Discrete):
         return [[f"action {i + int(space.start)}" for i in range(heads[0])]]
@@ -179,9 +180,8 @@ def move_names(space, bins):
     starts = np.ravel(space.start).astype(int)
     return [[f"{d}: {c + starts[d]}" for c in range(n)] for d, n in enumerate(heads)]
 
-
+# gathers the actions avalible, possibly simplifying actions for continous action space games
 def action_heads(space, bins):
-    """(choices per head, [choice per head] -> env action) for an action space."""
     if isinstance(space, spaces.Discrete):
         return [int(space.n)], lambda c: int(c[0]) + int(space.start)
     if isinstance(space, spaces.MultiDiscrete):
@@ -198,11 +198,10 @@ def action_heads(space, bins):
     raise ValueError(f"action space {space} is not supported")
 
 
+#A gymnasium environment with brain-sized inputs and outputs
 class Game:
-    """A gymnasium environment with brain-sized inputs and outputs."""
 
     def __init__(self, name, render=False, bins=None, make=None):
-        """render: False, True (a window) or "rgb_array" (frames for fly_viewer.py)."""
         self.name = name
         self.on_frame = None           # called after every game frame, so a viewer sees the repeated ones too
         self.preset = p = PRESETS.get(name.lower()) or Preset(name)
@@ -215,7 +214,7 @@ class Game:
         if render:
             kwargs["render_mode"] = "human" if render is True else render
         self.env = gymnasium.make(p.env_id, **kwargs)
-        # some games never end on their own: random play on a cliff can wander for thousands of steps
+        # some games never end on their own, random play on a cliff can wander for thousands of steps
         self.limit = None if self.env.spec.max_episode_steps else (p.max_steps or 1000)
         self.heads, self.to_action = action_heads(self.env.action_space, bins or p.bins)
         self.bins = bins or p.bins
@@ -238,8 +237,8 @@ class Game:
     def needs_calibration(self):
         return bool(self.mask.any())
 
+    #Measure the range of every unscaled input while acting at random
     def calibrate(self, steps=2000, seed=0):
-        """Measure the range of every unscaled input while acting at random."""
         rng = np.random.default_rng(seed)
         rows, ep = [], 0
         while len(rows) < steps:
@@ -268,7 +267,7 @@ class Game:
         return self.look(self.obs)
 
     def step(self, choice, gamma=1.0):
-        """Returns (inputs, game reward, shaping bonus, terminated, truncated)."""
+        #Returns (inputs, game reward, shaping bonus, terminated, truncated)
         p = self.preset
         before = p.potential(self.obs) if p.potential else 0.0
         action = self.to_action(choice)
