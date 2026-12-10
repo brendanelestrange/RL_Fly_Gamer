@@ -55,6 +55,10 @@ Games: `cartpole`, `acrobot`, `mountaincar`, `lunarlander`, `pendulum`, `frozenl
 
 `python fly_gym.py train --help` lists the rest.
 
+## Docker server (auto-updating)
+
+Run the viewer in Docker so it updates itself from `main`: see [docker/README.md](docker/README.md).
+
 ## Viewer page
 
 Pick a player, pause (Space), step one decision (→), new game, speed, Flappy gap. Click a legend entry

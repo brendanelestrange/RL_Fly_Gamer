@@ -10,3 +10,8 @@ Manifest.toml
 HOW_IT_WORKS.md
 .DS_Store
 __pycache__/
+
+# Docker: local settings and tokens
+.env
+.env.*
+!docker/.env.example

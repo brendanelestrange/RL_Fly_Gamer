@@ -1,0 +1,5 @@
+numpy
+gymnasium[classic-control,toy-text,box2d]
+flappy-bird-gymnasium
+pygame
+juliacall

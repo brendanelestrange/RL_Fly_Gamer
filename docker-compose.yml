@@ -1,0 +1,49 @@
+# Fly brain viewer + Watchtower. Setup and the security notes: docker/README.md
+#   copy docker/.env.example to .env, set FLY_DATA_DIR, then:  docker compose up -d
+name: flybrain
+
+services:
+  viewer:
+    image: ${FLY_IMAGE:-ghcr.io/brendanelestrange/rl_fly_gamer:main}
+    container_name: flybrain-viewer
+    restart: unless-stopped
+    init: true                                   # reaps child processes, forwards stop signals
+    ports:
+      # Only this PC by default. For the home network set FLY_PUBLISH=8303 and FLY_ALLOWED_HOSTS in .env.
+      - "${FLY_PUBLISH:-127.0.0.1:8303}:8303"
+    environment:
+      FLY_VIEWER_ALLOWED_HOSTS: ${FLY_ALLOWED_HOSTS:-}
+    volumes:
+      # FlyWire csv files, read-only (never baked into the image)
+      - ${FLY_DATA_DIR:?set FLY_DATA_DIR in .env to the folder with connections_princeton.csv}:/data:ro
+      - cache:/cache                             # connectome caches, so restarts and updates start fast
+    labels:
+      com.centurylinklabs.watchtower.enable: "true"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: ${FLY_MEM_LIMIT:-6g}
+    pids_limit: 512
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  watchtower:
+    # Maintained fork; the original containrrr/watchtower is archived and fails on Docker 29.
+    image: nickfedor/watchtower:1.25.0@sha256:319ead263bd498962c50c15fa7ba829cbbda002ca59a059847e72b3668c7f907
+    container_name: flybrain-watchtower
+    restart: unless-stopped
+    volumes:
+      # Watchtower needs the Docker socket to replace containers. It only touches containers labelled above.
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: ["--label-enable", "--interval", "${FLY_UPDATE_INTERVAL:-300}", "--cleanup", "--include-restarting"]
+    environment:
+      # Only for a private package: a token with read:packages only (see docker/README.md). Leave empty otherwise.
+      REPO_USER: ${GHCR_USER:-}
+      REPO_PASS: ${GHCR_TOKEN:-}
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  cache:

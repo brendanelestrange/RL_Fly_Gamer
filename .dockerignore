@@ -1,0 +1,14 @@
+# Only what the image needs; keeps data, secrets and git history out of the build context
+.git
+.github
+.venv
+**/__pycache__
+*.csv
+*.csv.gz
+*.jls
+.env
+.env.*
+docker-compose*.yml
+docker/.env*
+*.md
+!docker/requirements.txt

@@ -45,6 +45,9 @@ DEFAULT_FPS = 30
 EXPLORE = 0.1                    # random actions while learning (--learn)
 STEP_SECONDS = 1.6               # "One decision" plays this slowly
 END_SECONDS = 0.9
+MAX_CLIENTS = 16                 # open viewer tabs; each one holds a server thread
+MAX_BODY = 4096                  # control messages are tiny
+STUCK_SECONDS = 600              # /healthz fails when the game loop has not moved for this long (switching can be slow)
 
 VIEWER_HELPERS = r"""
 # Same decision (and same random draws) as brain_step!, but keeps every spike.
@@ -67,7 +70,7 @@ end
 
 # The simulated neuropil where each neuron has most of its synapses (needs one pass over the big csv, so cached).
 function neuron_regions(path, ids, neuropils)
-    cache = "$path.regions.$(hash((neuropils, length(ids)))).jls"
+    cache = FlyBrain.cache_file(path, "regions.$(hash((neuropils, length(ids))))")
     isfile(cache) && return deserialize(cache)
     index = Dict(id => k for (k, id) in enumerate(ids))
     syn = [Dict{String,Int}() for _ in ids]
@@ -229,12 +232,12 @@ class Fly:
 
     def root_ids(self):
         """FlyWire ids, or None if the agent was built from other neuropils."""
-        c = self.jl.seval(f'load_connectome(raw"{ROOT / "connections_princeton.csv"}"; neuropils={self.neuropil_list()})')
+        c = self.jl.seval(f'load_connectome(raw"{fy.CONNECTOME}"; neuropils={self.neuropil_list()})')
         ids = np.array(c.ids)
         return ids if len(ids) == self.N else None
 
     def regions(self, ids):
-        fn = self.jl.seval(f'ids -> neuron_regions(raw"{ROOT / "connections_princeton.csv"}", '
+        fn = self.jl.seval(f'ids -> neuron_regions(raw"{fy.CONNECTOME}", '
                            f'Int.(collect(ids)), {self.neuropil_list()})')
         return [str(r) for r in fn(ids)]
 
@@ -298,6 +301,7 @@ class Hub:
         self.playing, self.steps_due, self.speed = True, 0, 1.0
         self.gap, self.restart = None, False           # gap: only for games with pipes
         self.players, self.current, self.wanted, self.meta = list(players), None, None, b"{}"
+        self.beat = time.monotonic()                   # last time the game loop was alive, for /healthz
 
     def send(self, msg):
         data = json.dumps(msg)
@@ -341,7 +345,9 @@ class Hub:
         """Block until someone is watching and something should happen. Returns "switch", "step" or "play"."""
         with self.lock:
             while not (self.wanted or (self.clients and (self.playing or self.steps_due))):
+                self.beat = time.monotonic()
                 self.lock.wait(0.25)               # short timeout so Ctrl+C is noticed
+            self.beat = time.monotonic()
             if self.wanted:
                 return "switch"
             if self.playing:
@@ -355,7 +361,9 @@ class Hub:
             time.sleep(min(left, 0.05))
 
 
-def make_handler(hub):
+def make_handler(hub, allowed_hosts=("localhost", "127.0.0.1")):
+    allowed_hosts = {h.lower() for h in allowed_hosts}
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -363,10 +371,11 @@ def make_handler(hub):
             pass
 
         def local(self):
-            """Only answer pages opened on this computer (blocks DNS-rebinding and cross-site posts)."""
-            host = self.headers.get("Host", "").rsplit(":", 1)[0]
+            """Only answer pages opened on this computer, or under a name given with --allow-host
+            (blocks DNS-rebinding and cross-site posts)."""
+            host = self.headers.get("Host", "").rsplit(":", 1)[0].lower()
             origin = self.headers.get("Origin")
-            ok = host in ("localhost", "127.0.0.1") and (
+            ok = host in allowed_hosts and (
                 origin is None or origin.split("://")[-1] == self.headers.get("Host"))
             if not ok:
                 self.reply(403, b"forbidden", "text/plain")
@@ -381,6 +390,9 @@ def make_handler(hub):
             self.wfile.write(body)
 
         def do_GET(self):
+            if self.path == "/healthz" and self.client_address[0] == "127.0.0.1":   # Docker healthcheck, from inside
+                alive = time.monotonic() - hub.beat < STUCK_SECONDS
+                return self.reply(200 if alive else 503, b"ok" if alive else b"game loop stuck", "text/plain")
             if not self.local():
                 return
             if self.path == "/":
@@ -393,18 +405,22 @@ def make_handler(hub):
                 self.reply(404, b"not found", "text/plain")
 
         def stream(self):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.close_connection = True
             q = queue.Queue(maxsize=12)
+            q.put_nowait(json.dumps(hub.state()))
             with hub.lock:
-                q.put_nowait(json.dumps(hub.state()))
-                hub.clients.append(q)
-                hub.lock.notify_all()
+                full = len(hub.clients) >= MAX_CLIENTS
+                if not full:
+                    hub.clients.append(q)
+                    hub.lock.notify_all()
+            if full:
+                return self.reply(503, b"too many viewers", "text/plain")
+            self.close_connection = True
             try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
                 while True:
                     try:
                         line = "data: " + q.get(timeout=5) + "\n\n"
@@ -421,7 +437,14 @@ def make_handler(hub):
         def do_POST(self):
             if not self.local():
                 return
-            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                size = -1
+            if not 0 <= size <= MAX_BODY:
+                self.close_connection = True
+                return self.reply(413, b"too large", "text/plain")
+            body = self.rfile.read(size)
             try:
                 if self.path != "/control":
                     raise ValueError(self.path)
@@ -576,6 +599,16 @@ def run(args, hub, show, players):
         hub.pause_for(wait - (time.monotonic() - t0))
 
 
+def watchdog(hub):
+    """Exit when the game loop hangs, so Docker's restart policy starts a fresh process (Docker never restarts
+    a container just for failing its healthcheck)."""
+    while True:
+        time.sleep(30)
+        if time.monotonic() - hub.beat > STUCK_SECONDS:
+            print(f"game loop stuck for over {STUCK_SECONDS} s, exiting so the container restarts", flush=True)
+            os._exit(3)
+
+
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--load", help="a player saved by fly_gym.py (.npz). Default: the first player in --players")
@@ -585,15 +618,22 @@ def parse_args(argv=None):
     ap.add_argument("--lr", type=float, default=0.2, help="--game --learn: synapse learning rate")
     ap.add_argument("--critic-lr", type=float, default=0.05, help="--learn: learning rate of the reward prediction")
     ap.add_argument("--gamma", type=float, default=0.99, help="--learn: discount per decision")
-    ap.add_argument("--coords", default=str(ROOT / "coordinates_princeton.csv"), help="FlyWire neuron positions")
+    ap.add_argument("--coords", default=os.environ.get("FLYBRAIN_COORDS") or str(ROOT / "coordinates_princeton.csv"), help="FlyWire neuron positions")
     ap.add_argument("--game-seed", type=int, help="first game's seed (default: the games the test commands play)")
     ap.add_argument("--neuropils", help=f"--game: default {fy.NEUROPILS}. Players remember their own")
     ap.add_argument("--pop", type=int, default=20, help="--game: neurons per input/output population")
     ap.add_argument("--K", type=int, default=500, help="--game: neurons read out")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--pipe-gap", type=int, help="Flappy Bird's gap (default: as trained)")
-    ap.add_argument("--port", type=int, default=8303)
+    ap.add_argument("--port", type=int, default=int(os.environ.get("FLY_VIEWER_PORT") or 8303))
+    ap.add_argument("--bind", default=os.environ.get("FLY_VIEWER_BIND") or "127.0.0.1",
+                    help="address to listen on (0.0.0.0 only inside a container or behind a firewall)")
+    ap.add_argument("--allow-host", action="append", default=[h for h in os.environ.get("FLY_VIEWER_ALLOWED_HOSTS", "")
+                                                                 .split(",") if h.strip()],
+                    help="extra host name the page may be opened under (repeatable), e.g. the PC's LAN name")
     ap.add_argument("--no-open", action="store_true", help="don't open the browser")
+    ap.add_argument("--watchdog", action="store_true", default=bool(os.environ.get("FLY_VIEWER_WATCHDOG")),
+                    help="exit if the game loop hangs (for running under a restart policy)")
     args = ap.parse_args(argv)
     if args.load and args.game:
         ap.error("use --load (a saved brain) or --game (an untrained one), not both")
@@ -630,9 +670,12 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: os._exit(0))
     if args.learn and not show.fly.learning:
         print("--learn ignored: a readout brain's synapses are frozen")
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(hub))
+    hosts = ["localhost", "127.0.0.1", *(h.strip() for h in args.allow_host)]
+    server = ThreadingHTTPServer((args.bind, args.port), make_handler(hub, hosts))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    if args.watchdog:
+        threading.Thread(target=watchdog, args=(hub,), daemon=True).start()
     url = f"http://localhost:{args.port}/"
     print(f"open {url}   (Ctrl+C to stop)", flush=True)
     if not args.no_open:
