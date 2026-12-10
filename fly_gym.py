@@ -26,6 +26,8 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent
+# The FlyWire synapse table; FLYBRAIN_CONNECTOME points somewhere else (the Docker image mounts it read-only)
+CONNECTOME = Path(os.environ.get("FLYBRAIN_CONNECTOME") or ROOT / "connections_princeton.csv")
 EVAL_SEED = 900_000_000        # evaluation games never overlap training games
 VALID_SEED = 600_000_000       # games used to choose between greedy and sampled play
 # smell circuit (antennal lobe, lateral horn, mushroom body calyx) + premotor lateral accessory lobes: 11,795 neurons
@@ -110,14 +112,14 @@ def start_julia(seed):
 
 class FlyBrainPlayer:
     #The connectome with one input pair per game value and one output population per choice
-        def __init__(self, n_obs, n_out, cfg, wiring=None):
+    def __init__(self, n_obs, n_out, cfg, wiring=None):
         self.pop = min(cfg["pop"], MAX_INPUT_NEURONS // (2 * n_obs))
         if self.pop < 2:
             raise ValueError(f"{n_obs} inputs are too many for this brain (about {MAX_INPUT_NEURONS // 4} at most)")
         self.jl = jl = start_julia(cfg["seed"])
         neuropils = "nothing" if cfg["neuropils"] == "all" else json.dumps(cfg["neuropils"].split(","))
         self.agent = jl.seval(
-            f'make_agent(raw"{ROOT / "connections_princeton.csv"}"; n_obs={n_obs}, n_actions={n_out}, '
+            f'make_agent(raw"{CONNECTOME}"; n_obs={n_obs}, n_actions={n_out}, '
             f'neuropils={neuropils}, n_per_pop={self.pop}, action_ms={cfg["action_ms"]}, '
             f'params=FlyBrain.Params(lr={float(cfg["stdp_lr"])}))')
         jl.downstream_outputs_b(self.agent, self.pop)

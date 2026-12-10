@@ -9,8 +9,11 @@ struct Connectome
 end
 
 
+# Caches go next to the csv, or into $FLYBRAIN_CACHE when that is set (e.g. when the csv is mounted read-only).
+cache_file(path, tag) = joinpath(get(ENV, "FLYBRAIN_CACHE", dirname(abspath(path))), basename(path) * ".$tag.jls")
+
 function load_connectome(path; neuropils=nothing, min_syn=5)
-    cache = "$path.$(hash((neuropils, min_syn))).jls"
+    cache = cache_file(path, hash((neuropils, min_syn)))
     isfile(cache) && return deserialize(cache)
     c = read_connectome(path, neuropils, min_syn)
     serialize(cache, c)

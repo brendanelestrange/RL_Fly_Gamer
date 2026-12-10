@@ -1,0 +1,15 @@
+# Weekly pull requests for pinned versions: GitHub Actions SHAs, base image digests, Watchtower, Python packages.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: pip
+    directory: /docker
+    schedule: { interval: weekly }
